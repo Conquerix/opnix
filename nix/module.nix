@@ -22,7 +22,7 @@
 
   # Create a new pkgs instance with our overlay
   pkgsWithOverlay = import pkgs.path {
-    inherit (pkgs) system;
+    system = pkgs.stdenv.hostPlatform.system;
     overlays = [
       (final: prev: {
         opnix = import ./package.nix {pkgs = final;};
@@ -411,7 +411,7 @@ in {
             script = ''
               # Ensure output directory exists with correct permissions
               mkdir -p ${cfg.outputDir}
-              chmod 750 ${cfg.outputDir}
+              chmod 751 ${cfg.outputDir}
 
               # Create systemd integration directories if needed
               ${lib.optionalString cfg.systemdIntegration.enable (

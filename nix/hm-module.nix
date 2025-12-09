@@ -22,7 +22,7 @@
 
   # Create a new pkgs instance with our overlay
   pkgsWithOverlay = import pkgs.path {
-    inherit (pkgs) system;
+    system = pkgs.stdenv.hostPlatform.system;
     overlays = [
       (final: prev: {
         opnix = import ./package.nix {pkgs = final;};
@@ -57,7 +57,10 @@
 
       group = lib.mkOption {
         type = lib.types.str;
-        default = "users";
+        default =
+          if pkgs.stdenv.isDarwin
+          then "staff"
+          else "users";
         description = "Group that owns the secret file";
       };
 
