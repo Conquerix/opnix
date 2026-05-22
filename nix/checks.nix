@@ -1,45 +1,16 @@
-{ pkgs, src }:
-
-let
-  darwinFrameworks =
-    if pkgs.stdenv.isDarwin then [
-      pkgs.darwin.apple_sdk.frameworks.CoreFoundation
-      pkgs.darwin.apple_sdk.frameworks.Security
-    ] else [ ];
-in
 {
+  pkgs,
+  src,
+  vendorHash,
+}: {
   # Run tests
-  go-tests = pkgs.stdenv.mkDerivation {
-    name = "opnix-go-tests";
+  go-tests = pkgs.buildGoModule {
+    pname = "opnix-go-tests";
+    version = "0.10.1";
     inherit src;
+    inherit vendorHash;
 
-    nativeBuildInputs = [ pkgs.go ];
-    buildInputs = darwinFrameworks;
-
-    # Required for darwin frameworks
-    NIX_LDFLAGS =
-      if pkgs.stdenv.isDarwin then
-        "-F${pkgs.darwin.apple_sdk.frameworks.CoreFoundation}/Library/Frameworks -framework CoreFoundation " +
-        "-F${pkgs.darwin.apple_sdk.frameworks.Security}/Library/Frameworks -framework Security"
-      else "";
-
-    buildPhase = ''
-      # Set up Go environment
-      export GOPATH=$TMPDIR/go
-      export GOCACHE=$TMPDIR/go-cache
-      export GO111MODULE=on
-
-      # Create a clean project directory
-      mkdir -p $TMPDIR/workspace
-      cd $TMPDIR/workspace
-
-      # Copy source files
-      cp -r $src/* .
-
-      # Initialize and verify modules
-      go mod download
-
-      # Run tests
+    checkPhase = ''
       go test ./...
     '';
 
@@ -47,83 +18,58 @@ in
   };
 
   # Run golangci-lint
-  go-lint = pkgs.stdenv.mkDerivation {
-    name = "opnix-go-lint";
+  go-lint = pkgs.buildGoModule {
+    pname = "opnix-go-lint";
+    version = "0.10.1";
     inherit src;
+    inherit vendorHash;
 
-    nativeBuildInputs = [ pkgs.go pkgs.golangci-lint ];
-    buildInputs = darwinFrameworks;
+    nativeBuildInputs = [pkgs.golangci-lint];
 
-    # Required for darwin frameworks
-    NIX_LDFLAGS =
-      if pkgs.stdenv.isDarwin then
-        "-F${pkgs.darwin.apple_sdk.frameworks.CoreFoundation}/Library/Frameworks -framework CoreFoundation " +
-        "-F${pkgs.darwin.apple_sdk.frameworks.Security}/Library/Frameworks -framework Security"
-      else "";
+    buildPhase = ''
+      export GOLANGCI_LINT_CACHE=$TMPDIR/golangci-lint
+      export XDG_CACHE_HOME=$TMPDIR/cache
 
-    buildPhase =
-      ''
-                # Set up Go environment
-                export GOPATH=$TMPDIR/go
-                export GOCACHE=$TMPDIR/go-cache
-                export GO111MODULE=on
-                export GOLANGCI_LINT_CACHE=$TMPDIR/golangci-lint
-                export XDG_CACHE_HOME=$TMPDIR/cache
+      mkdir -p $GOLANGCI_LINT_CACHE
+      mkdir -p $XDG_CACHE_HOME
 
-                # Create all necessary directories
-                mkdir -p $GOLANGCI_LINT_CACHE
-                mkdir -p $XDG_CACHE_HOME
-                mkdir -p $GOCACHE
-                mkdir -p $GOPATH
+      ${
+        let
+          cfg = ''
+            version: "2"
+            linters:
+              default: standard
+              settings:
+                errcheck:
+                  exclude-functions:
+                    - fmt.Fprintf
+              exclusions:
+                rules:
+                  - path: ".*_test\\.go$"
+                    linters:
+                      - errcheck
+          '';
+        in "echo -n '${cfg}' >> .golangci.yaml"
+      }
 
-                # Create and move to workspace
-                mkdir -p $TMPDIR/workspace
-                cd $TMPDIR/workspace
-
-                # Copy source files
-                cp -r $src/* .
-
-                ${
-                  let
-                    cfg = ''
-        version: "2"
-        linters:
-          default: standard
-          settings:
-            errcheck:
-              exclude-functions:
-                - fmt.Fprintf
-          exclusions:
-            rules:
-              - path: ".*_test\\.go$"
-                linters:
-                  - errcheck
-                    '';
-                  in
-                    "echo -n '${cfg}' >> .golangci.yaml"
-                }
-
-                # Initialize modules
-                go mod download
-
-                # Run linter
-                golangci-lint run --allow-parallel-runners \
-                  --timeout=5m \
-                  --max-same-issues=20 \
-                  ./...
-      '';
+      golangci-lint run --allow-parallel-runners \
+        --timeout=5m \
+        --max-same-issues=20 \
+        ./...
+    '';
 
     installPhase = "touch $out";
   };
 
   # Check nix formatting
-  nix-fmt-check = pkgs.runCommand "opnix-nix-fmt-check"
+  nix-fmt-check =
+    pkgs.runCommand "opnix-nix-fmt-check"
     {
-      nativeBuildInputs = [ pkgs.alejandra ];
+      nativeBuildInputs = [pkgs.alejandra];
       inherit src;
     } ''
-    cp -r $src/* .
-    alejandra --check .
-    touch $out
-  '';
+      cp -r $src/* .
+      alejandra --check .
+      touch $out
+    '';
 }

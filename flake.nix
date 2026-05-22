@@ -19,24 +19,25 @@
       };
 
       src = import ./nix/source.nix {inherit pkgs;};
+      vendorHash = "sha256-H1v3SmLSrKgIUJInloLrFKTECddhZtBomFyIb8aqFzk=";
 
       buildOpnix = pkgs.buildGoModule {
         pname = "opnix";
-        version = "0.7.0";
+        version = "0.10.1";
         inherit src;
-        vendorHash = "sha256-rmwZue0X6o0q29ZVe9bWHBOxHVx/yiMJXHc4urooaHo=";
+        inherit vendorHash;
         subPackages = ["cmd/opnix"];
       };
 
       checks =
-        import ./nix/checks.nix {inherit pkgs src;}
+        import ./nix/checks.nix {inherit pkgs src vendorHash;}
         // {
           build = buildOpnix;
         };
     in {
-      devShells.default = import ./nix/devshell.nix {inherit pkgs buildOpnix;};
       packages.default = buildOpnix;
       inherit checks;
+      devShells.default = import ./nix/devshell.nix {inherit pkgs buildOpnix;};
       formatter = pkgs.alejandra;
     })
     // {

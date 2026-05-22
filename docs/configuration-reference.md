@@ -229,6 +229,8 @@ When using advanced service configuration (NixOS only), each service supports:
 - **Default**: `["opnix-secrets.service"]`
 - **Description**: Additional systemd dependencies for this service
 
+Prefer ordering managed services with `After=opnix-secrets.service` and `Wants=opnix-secrets.service`. Avoid `Requires=opnix-secrets.service` unless the service must fail hard when OpNix fails; hard requirements can deadlock if OpNix triggers a restart while the managed service is ordered after `opnix-secrets.service`.
+
 ### Path Template Configuration
 
 #### `pathTemplate`
@@ -254,7 +256,7 @@ When using advanced service configuration (NixOS only), each service supports:
 
 #### `systemdIntegration`
 - **Type**: `systemdIntegrationOptions`
-- **Default**: `{}`
+- **Default**: `{ enable = true; }`
 - **Description**: Advanced systemd integration configuration
 
 **Example:**
@@ -272,7 +274,7 @@ services.onepassword-secrets.systemdIntegration = {
 
 #### `enable`
 - **Type**: `bool`
-- **Default**: `false`
+- **Default**: `true`
 - **Description**: Enable advanced systemd integration features
 
 #### `services`
@@ -298,7 +300,7 @@ services.onepassword-secrets.systemdIntegration = {
 
 ##### `changeDetection.hashFile`
 - **Type**: `str`
-- **Default**: `"/var/lib/opnix/secret-hashes"`
+- **Default**: `"/var/lib/opnix/secret-hashes.json"`
 - **Description**: File to store secret content hashes for change detection
 
 #### `errorHandling`
@@ -354,7 +356,7 @@ programs.onepassword-secrets = {
 - **Type**: `attrsOf homeSecretOptions`
 - **Default**: `{}`
 - **Description**: Declarative secrets for Home Manager
-- **Notes**: Paths are relative to home directory
+- **Notes**: Relative paths are resolved from the home directory; absolute paths are used as-is
 
 **Example:**
 ```nix
@@ -377,7 +379,7 @@ programs.onepassword-secrets.secrets = {
 #### `path`
 - **Type**: `nullOr str`
 - **Default**: `null`
-- **Description**: Path relative to home directory. If null, uses secret name
+- **Description**: Path for the secret file. Relative paths are resolved from the home directory; absolute paths are used as-is. If null, uses secret name
 - **Example**: `".ssh/id_rsa"`
 
 #### `owner`
@@ -620,6 +622,94 @@ services.onepassword-secrets = {
   tokenFile = "/home/user/.config/opnix/token";
 };
 ```
+
+## Development Shell Environments
+
+OpNix can resolve 1Password secrets directly into environment variables for development tooling. This is useful for `nix develop` shells, CI jobs, or local scripting where writing secrets to disk is undesirable.
+
+### Environment Configuration
+
+Describe your environment in Nix (or provide JSON on the CLI):
+
+```nix
+{
+  format = "shell";
+  vars = [
+    { name = "API_TOKEN"; reference = "op://Homelab/API/token"; }
+    { name = "STATIC_VALUE"; value = "local-dev"; }
+    { name = "OPTIONAL_PASSWORD"; reference = "op://Services/Database/password"; optional = true; }
+  ];
+}
+```
+
+#### Fields
+
+- `vars` (required): Array of environment variable definitions.
+  - `name` (required): Uppercase environment variable name.
+  - `reference`: 1Password reference in the format `op://Vault/Item/field`.
+  - `value`: Static fallback value when no reference is needed.
+  - `optional`: Skip the variable when resolution fails instead of raising an error.
+  - `preserveWhitespace`: Keep leading/trailing whitespace in the resolved value (defaults to trimming).
+- `format` (optional): Preferred output format (`shell`, `dotenv`, or `json`). Can be overridden with the CLI flag.
+
+### CLI Usage
+
+Resolve environment variables on demand:
+
+```bash
+# Inline JSON for quick scripting
+opnix env -config-json '{"vars":[{"name":"API_TOKEN","reference":"op://Homelab/API/token"}]}'
+
+# Emit dotenv-compatible output
+opnix env -config-json '{"vars":[{"name":"API_TOKEN","reference":"op://Homelab/API/token"}]}' -format dotenv
+
+# Produce a JSON object
+opnix env -config-json '{"vars":[{"name":"API_TOKEN","reference":"op://Homelab/API/token"}]}' -format json
+```
+
+The command reads tokens from `OP_SERVICE_ACCOUNT_TOKEN` or `-token-file` just like `opnix secret`. Static `value` entries do not require a token.
+
+### Devshell Integration
+
+The default OpNix devshell automatically evaluates `opnix env` when an environment configuration is provided.
+
+```nix
+let
+  opnixEnvConfig = {
+    vars = [
+      { name = "API_TOKEN"; reference = "op://Homelab/DevShell API/token"; }
+      { name = "STATIC_ENV"; value = "dev"; }
+    ];
+  };
+
+  opnixEnvTokenFile =
+    let tokenPath = builtins.getEnv "OPNIX_ENV_TOKEN_FILE";
+    in if tokenPath == "" then null else tokenPath;
+in {
+  devShells.default = import ./nix/devshell.nix ({
+    inherit pkgs buildOpnix opnixEnvConfig;
+  } // pkgs.lib.optionalAttrs (opnixEnvTokenFile != null) {
+    inherit opnixEnvTokenFile;
+  });
+}
+```
+
+Runtime behaviour can be tweaked with environment variables:
+
+- `OPNIX_ENV_TOKEN_FILE`: Custom token path for devshell usage (defaults to `$HOME/.config/opnix/token` when unset).
+- `OPNIX_ENV_DISABLE`: Any non-empty value skips secret resolution (useful for CI or offline work).
+
+Recommended token workflow for devshells:
+
+```bash
+mkdir -p ~/.config/opnix
+opnix token -path ~/.config/opnix/token set
+chmod 600 ~/.config/opnix/token
+export OPNIX_ENV_TOKEN_FILE=$HOME/.config/opnix/token
+# or add the export to your shell profile/direnv
+```
+
+If the command succeeds, environment variables are exported via `eval` so subsequent shell commands can access them immediately. Errors are surfaced on stderr without terminating the shell.
 
 ## Validation and Assertions
 
