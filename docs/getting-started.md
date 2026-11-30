@@ -106,7 +106,8 @@ programs.onepassword-secrets = {
   
   secrets = {
     sshPrivateKey = {
-      reference = "op://Personal/SSH/private-key";
+      reference = "op://Personal/SSH/id_ed25519";
+      kind = "file";
       path = ".ssh/id_rsa";
       mode = "0600";
     };
@@ -193,6 +194,12 @@ darwin-rebuild switch --flake .
 home-manager switch --flake .
 ```
 
+> **Note:** On NixOS, enabling `services.onepassword-secrets.enable = true` now adds
+> `opnix` to `environment.systemPackages` automatically, so the rebuild above is the
+> only install step required. If you previously added `opnix` via a manual overlay
+> or your own `environment.systemPackages` entry, that entry is now redundant and can
+> be removed.
+
 **Set the token** using the OpNix CLI:
 
 ```bash
@@ -238,6 +245,13 @@ ls -la /usr/local/var/opnix/secrets/  # macOS
 ls -la ~/.ssh/
 ls -la ~/.config/myapp/
 ```
+
+When changing a 1Password reference, keep the old field available until the
+new generation has been verified and older generations that use the old field
+are no longer expected to be used for rollback. NixOS generations retain the
+reference, not the secret value, so an older generation cannot resolve a field
+that has already been deleted. See
+[Secret Reference Migrations and Rollback Safety](./migration-guide.md#secret-reference-migrations-and-rollback-safety).
 
 ## Platform-Specific Notes
 
@@ -288,27 +302,17 @@ services.onepassword-secrets.secrets = {
 };
 ```
 
-### Database Credentials
+### Consumers That Require Inline Credentials
 
-```nix
-services.onepassword-secrets.secrets = {
-  postgresPassword = {
-    reference = "op://Homelab/Database/password";
-    owner = "postgres";
-    group = "postgres";
-    services = ["postgresql"];
-  };
-};
+Nix-generated files such as `services.postgresql.initialScript` are written to
+the Nix store. Shell expressions like `$(cat /path/to/secret)` are not expanded
+inside those files and must not be used to embed OpNix values during evaluation.
 
-# Reference the secret in your PostgreSQL config
-services.postgresql = {
-  enable = true;
-  authentication = "local all all trust";
-  initialScript = pkgs.writeText "init.sql" ''
-    ALTER USER postgres PASSWORD '$(cat ${config.services.onepassword-secrets.secretPaths.postgresPassword})';
-  '';
-};
-```
+Prefer application options that accept a credential file. If an application
+requires an inline value, generate or update its configuration outside the Nix
+store during service startup or activation, after OpNix has materialized the
+secret. Keep the generated file permissions restrictive and do not log its
+contents.
 
 ### API Keys for Services
 

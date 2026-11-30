@@ -57,8 +57,14 @@
 
       reference = lib.mkOption {
         type = lib.types.str;
-        description = "1Password reference in the format op://vault/item/field";
+        description = "1Password reference in the format op://vault/item/field or op://vault/item/filename";
         example = "op://Personal/ssh-key/private-key";
+      };
+
+      kind = lib.mkOption {
+        type = lib.types.enum ["field" "file"];
+        default = "field";
+        description = "Whether to resolve a text field or download a Document/attachment as raw bytes";
       };
 
       owner = lib.mkOption {
@@ -121,6 +127,7 @@ in {
       example = {
         sshPrivateKey = {
           reference = "op://Personal/SSH/private-key";
+          kind = "file";
           path = ".ssh/id_rsa";
           mode = "0600";
         };
@@ -130,6 +137,50 @@ in {
           mode = "0640";
         };
       };
+    };
+
+    templates = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.submodule {
+        options = {
+          path = lib.mkOption {
+            type = lib.types.str;
+            description = "Output path for the rendered template";
+          };
+          content = lib.mkOption {
+            type = lib.types.str;
+            description = "Literal template content containing OpNix placeholders";
+          };
+          owner = lib.mkOption {
+            type = lib.types.str;
+            default = config.home.username;
+          };
+          group = lib.mkOption {
+            type = lib.types.str;
+            default =
+              if pkgs.stdenv.isDarwin
+              then "staff"
+              else "users";
+          };
+          mode = lib.mkOption {
+            type = lib.types.str;
+            default = "0600";
+          };
+        };
+      });
+      default = {};
+      description = "Named templates rendered with declarative field secrets at runtime";
+    };
+
+    placeholder = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      readOnly = true;
+      description = "Runtime placeholders for named field secrets";
+    };
+
+    templatePaths = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      readOnly = true;
+      description = "Resolved output paths for declarative templates";
     };
 
     secretPaths = lib.mkOption {
@@ -144,6 +195,16 @@ in {
   };
 
   config = lib.mkMerge [
+    {
+      programs.onepassword-secrets.placeholder =
+        if cfg.enable
+        then lib.mapAttrs (name: _: "<OPNIX:${builtins.hashString "sha256" name}>") (lib.filterAttrs (_: secret: secret.kind == "field") (validateSecretKeys cfg.secrets))
+        else {};
+      programs.onepassword-secrets.templatePaths =
+        if cfg.enable
+        then lib.mapAttrs (name: template: resolveHomeSecretPath name template) cfg.templates
+        else {};
+    }
     # Always define secretPaths to prevent evaluation errors (fixes GitHub issue)
     {
       programs.onepassword-secrets.secretPaths =
@@ -175,16 +236,25 @@ in {
           pkgs.writeText "hm-opnix-declarative-secrets.json" (builtins.toJSON {
             secrets =
               lib.mapAttrsToList (name: secret: {
+                inherit name;
                 path =
                   if secret.path != null
                   then secret.path
                   else name;
                 reference = secret.reference;
+                kind = secret.kind;
                 owner = secret.owner;
                 group = secret.group;
                 mode = secret.mode;
               })
               (validateSecretKeys cfg.secrets);
+            templates =
+              lib.mapAttrsToList (name: template: {
+                inherit name;
+                path = cfg.templatePaths.${name};
+                inherit (template) content owner group mode;
+              })
+              cfg.templates;
           })
         else null;
 
@@ -201,6 +271,10 @@ in {
             assertion = configCount > 0;
             message = "OpNix Home Manager: At least one of configFiles or secrets must be specified";
           }
+          {
+            assertion = cfg.templates == {} || hasDeclarativeSecrets;
+            message = "OpNix: templates require declarative secrets; configFiles have separate placeholder scopes";
+          }
         ]
         ++ (lib.flatten (lib.mapAttrsToList (name: secret: [
             {
@@ -208,7 +282,12 @@ in {
               message = "OpNix secret '${name}': mode '${secret.mode}' is not a valid octal permission (e.g., 0644, 0600)";
             }
           ])
-          cfg.secrets));
+          cfg.secrets))
+        ++ (lib.mapAttrsToList (name: template: {
+            assertion = builtins.match "^(0[0-7]{3}|[0-7]{3})$" template.mode != null;
+            message = "OpNix template mode is not an ordinary octal permission: ${name}: ${template.mode}";
+          })
+          cfg.templates);
 
       # Main configuration
       home.packages = [pkgsWithOverlay.opnix];

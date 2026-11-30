@@ -5,15 +5,37 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/brizzbuzz/opnix/internal/config"
+	"github.com/brizzbuzz/opnix/internal/errors"
 )
 
 // Mock client for testing
 type mockClient struct {
 	secrets      map[string]string
+	files        map[string][]byte
 	resolveCalls map[string]int
+	resolveErr   error
+	fileErr      error
+	fileCalls    int
+}
+
+func (m *mockClient) ResolveFiles(references []string) (map[string][]byte, error) {
+	m.fileCalls++
+	if m.fileErr != nil {
+		return nil, m.fileErr
+	}
+	resolved := make(map[string][]byte, len(references))
+	for _, reference := range references {
+		value, ok := m.files[reference]
+		if !ok {
+			return nil, fmt.Errorf("file not found")
+		}
+		resolved[reference] = value
+	}
+	return resolved, nil
 }
 
 func (m *mockClient) ResolveSecret(reference string) (string, error) {
@@ -27,6 +49,10 @@ func (m *mockClient) ResolveSecret(reference string) (string, error) {
 }
 
 func (m *mockClient) ResolveSecrets(references []string) (map[string]string, error) {
+	if m.resolveErr != nil {
+		return nil, m.resolveErr
+	}
+
 	resolved := make(map[string]string, len(references))
 	for _, reference := range references {
 		value, err := m.ResolveSecret(reference)
@@ -36,6 +62,49 @@ func (m *mockClient) ResolveSecrets(references []string) (map[string]string, err
 		resolved[reference] = value
 	}
 	return resolved, nil
+}
+
+func TestProcessorMissingReferencePreservesExistingSecrets(t *testing.T) {
+	const reference = "op://Example/Service/old-field"
+	providerErr := &errors.ProviderResolutionError{Failures: []*errors.ProviderError{{
+		Kind:      errors.ProviderErrorMissingReference,
+		Reference: reference,
+		Issue:     "field_not_found",
+	}}}
+	tmpDir := t.TempDir()
+	existingPath := filepath.Join(tmpDir, "database/password")
+	if err := os.MkdirAll(filepath.Dir(existingPath), 0755); err != nil {
+		t.Fatalf("Failed to create existing secret directory: %v", err)
+	}
+	if err := os.WriteFile(existingPath, []byte("existing-secret"), 0600); err != nil {
+		t.Fatalf("Failed to create existing secret: %v", err)
+	}
+
+	processor := NewProcessor(&mockClient{resolveErr: providerErr}, tmpDir)
+	result, err := processor.Process(&config.Config{Secrets: []config.Secret{{
+		Path:      "database/password",
+		Reference: reference,
+	}}})
+	if err == nil {
+		t.Fatal("Expected missing reference error")
+	}
+	if result != nil {
+		t.Fatalf("Expected no process result, got %#v", result)
+	}
+	if got := errors.ExitCode(err); got != errors.ExitCodeMissingReference {
+		t.Fatalf("Expected exit code %d, got %d", errors.ExitCodeMissingReference, got)
+	}
+	if !strings.Contains(err.Error(), "older NixOS generation") {
+		t.Fatalf("Expected rollback recovery suggestion, got:\n%s", err)
+	}
+
+	content, readErr := os.ReadFile(existingPath)
+	if readErr != nil {
+		t.Fatalf("Failed to read existing secret: %v", readErr)
+	}
+	if string(content) != "existing-secret" {
+		t.Fatalf("Expected existing secret to remain unchanged, got %q", content)
+	}
 }
 
 func TestProcessor(t *testing.T) {
@@ -92,6 +161,91 @@ func TestProcessor(t *testing.T) {
 	}
 }
 
+func TestProcessorWritesBinaryFileExactly(t *testing.T) {
+	const reference = "op://vault/document/private-key"
+	want := []byte{0x00, 0xff, 0xfe, '\n', 0x80, 0x01}
+	tmpDir := t.TempDir()
+	processor := NewProcessor(&mockClient{files: map[string][]byte{reference: want}}, tmpDir)
+
+	_, err := processor.Process(&config.Config{Secrets: []config.Secret{{
+		Path:      "keys/private.key",
+		Reference: reference,
+		Kind:      config.SecretKindFile,
+	}}})
+	if err != nil {
+		t.Fatalf("Failed to process binary file: %v", err)
+	}
+
+	got, err := os.ReadFile(filepath.Join(tmpDir, "keys/private.key"))
+	if err != nil {
+		t.Fatalf("Failed to read binary output: %v", err)
+	}
+	if string(got) != string(want) {
+		t.Fatalf("Binary output changed: got %v, want %v", got, want)
+	}
+}
+
+func TestProcessorResolvesAllKindsBeforeWrites(t *testing.T) {
+	const (
+		fieldReference = "op://vault/item/password"
+		fileReference  = "op://vault/item/private-key"
+	)
+	tmpDir := t.TempDir()
+	existingPath := filepath.Join(tmpDir, "password")
+	if err := os.WriteFile(existingPath, []byte("existing-password"), 0600); err != nil {
+		t.Fatalf("Failed to create existing secret: %v", err)
+	}
+	fileErr := &errors.ProviderResolutionError{Failures: []*errors.ProviderError{{
+		Kind:      errors.ProviderErrorMissingReference,
+		Reference: fileReference,
+		Issue:     "file not found",
+	}}}
+	processor := NewProcessor(&mockClient{
+		secrets:      map[string]string{fieldReference: "new-password"},
+		fileErr:      fileErr,
+		resolveCalls: map[string]int{},
+	}, tmpDir)
+
+	result, err := processor.Process(&config.Config{Secrets: []config.Secret{
+		{Path: "password", Reference: fieldReference},
+		{Path: "private-key", Reference: fileReference, Kind: config.SecretKindFile},
+	}})
+	if err == nil {
+		t.Fatal("Expected file resolution error")
+	}
+	if result != nil {
+		t.Fatalf("Expected no result, got %#v", result)
+	}
+	if got := errors.ExitCode(err); got != errors.ExitCodeMissingReference {
+		t.Fatalf("Expected exit code %d, got %d", errors.ExitCodeMissingReference, got)
+	}
+	content, readErr := os.ReadFile(existingPath)
+	if readErr != nil {
+		t.Fatalf("Failed to read existing secret: %v", readErr)
+	}
+	if string(content) != "existing-password" {
+		t.Fatalf("Field was updated before file resolution completed: %q", content)
+	}
+}
+
+func TestProcessorResolutionFailureDoesNotCreateOutputDirectory(t *testing.T) {
+	const reference = "op://vault/item/missing.bin"
+	outputDir := filepath.Join(t.TempDir(), "secrets")
+	processor := NewProcessor(&mockClient{fileErr: &errors.ProviderResolutionError{Failures: []*errors.ProviderError{{
+		Kind: errors.ProviderErrorMissingReference, Reference: reference, Issue: "file not found",
+	}}}}, outputDir)
+
+	_, err := processor.Process(&config.Config{Secrets: []config.Secret{{
+		Path: "missing.bin", Reference: reference, Kind: config.SecretKindFile,
+	}}})
+	if err == nil {
+		t.Fatal("Expected resolution failure")
+	}
+	if _, statErr := os.Stat(outputDir); !os.IsNotExist(statErr) {
+		t.Fatalf("Expected output directory to remain absent, got %v", statErr)
+	}
+}
+
 func TestProcessorResolvesDuplicateReferencesOnce(t *testing.T) {
 	mock := &mockClient{
 		secrets: map[string]string{
@@ -123,6 +277,37 @@ func TestProcessorResolvesDuplicateReferencesOnce(t *testing.T) {
 
 	if got := mock.resolveCalls["op://vault/shared/field"]; got != 1 {
 		t.Fatalf("Expected duplicate reference to be resolved once, got %d", got)
+	}
+}
+
+func TestProcessorResolvesDuplicateFileReferenceOnce(t *testing.T) {
+	const reference = "op://vault/item/archive.bin"
+	want := []byte{0x00, 0xff, 0x01}
+	mock := &mockClient{files: map[string][]byte{reference: want}}
+	tmpDir := t.TempDir()
+	processor := NewProcessor(mock, tmpDir)
+
+	result, err := processor.Process(&config.Config{Secrets: []config.Secret{
+		{Path: "first.bin", Reference: reference, Kind: config.SecretKindFile},
+		{Path: "second.bin", Reference: reference, Kind: config.SecretKindFile},
+	}})
+	if err != nil {
+		t.Fatalf("Failed to process duplicate file reference: %v", err)
+	}
+	if result.ProcessedCount != 2 {
+		t.Fatalf("Expected 2 processed files, got %d", result.ProcessedCount)
+	}
+	if mock.fileCalls != 1 {
+		t.Fatalf("Expected one batched file resolution, got %d", mock.fileCalls)
+	}
+	for _, name := range []string{"first.bin", "second.bin"} {
+		got, readErr := os.ReadFile(filepath.Join(tmpDir, name))
+		if readErr != nil {
+			t.Fatalf("Failed to read %s: %v", name, readErr)
+		}
+		if string(got) != string(want) {
+			t.Fatalf("File %s changed bytes: got %v, want %v", name, got, want)
+		}
 	}
 }
 
@@ -213,6 +398,83 @@ func TestProcessorWithOwnership(t *testing.T) {
 	}
 	if info.Mode().Perm() != 0600 {
 		t.Errorf("Expected default permissions 0600, got %o", info.Mode().Perm())
+	}
+}
+
+func TestProcessorReconcilesExistingFileMode(t *testing.T) {
+	tests := []struct {
+		name            string
+		existingContent string
+		secretContent   string
+		existingMode    os.FileMode
+		declaredMode    string
+		expectedMode    os.FileMode
+	}{
+		{
+			name:            "content and mode changed",
+			existingContent: "old-secret-value",
+			secretContent:   "new-secret-value",
+			existingMode:    0600,
+			declaredMode:    "0400",
+			expectedMode:    0400,
+		},
+		{
+			name:            "mode changed with identical content",
+			existingContent: "same-secret-value",
+			secretContent:   "same-secret-value",
+			existingMode:    0600,
+			declaredMode:    "0400",
+			expectedMode:    0400,
+		},
+		{
+			name:            "default mode restored",
+			existingContent: "same-secret-value",
+			secretContent:   "same-secret-value",
+			existingMode:    0644,
+			expectedMode:    0600,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			outputPath := filepath.Join(tmpDir, "secret")
+			if err := os.WriteFile(outputPath, []byte(tt.existingContent), tt.existingMode); err != nil {
+				t.Fatalf("Failed to create existing secret: %v", err)
+			}
+			if err := os.Chmod(outputPath, tt.existingMode); err != nil {
+				t.Fatalf("Failed to set existing secret mode: %v", err)
+			}
+
+			processor := NewProcessor(&mockClient{secrets: map[string]string{
+				"op://vault/item/field": tt.secretContent,
+			}}, tmpDir)
+			cfg := &config.Config{Secrets: []config.Secret{{
+				Path:      "secret",
+				Reference: "op://vault/item/field",
+				Mode:      tt.declaredMode,
+			}}}
+
+			if _, err := processor.Process(cfg); err != nil {
+				t.Fatalf("Failed to process existing secret: %v", err)
+			}
+
+			content, err := os.ReadFile(outputPath)
+			if err != nil {
+				t.Fatalf("Failed to read processed secret: %v", err)
+			}
+			if string(content) != tt.secretContent {
+				t.Errorf("Expected secret content %q, got %q", tt.secretContent, string(content))
+			}
+
+			info, err := os.Stat(outputPath)
+			if err != nil {
+				t.Fatalf("Failed to stat processed secret: %v", err)
+			}
+			if info.Mode().Perm() != tt.expectedMode {
+				t.Errorf("Expected permissions %04o, got %04o", tt.expectedMode, info.Mode().Perm())
+			}
+		})
 	}
 }
 

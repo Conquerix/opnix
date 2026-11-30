@@ -42,6 +42,69 @@ func TestLoad(t *testing.T) {
 	}
 }
 
+func TestLoadSecretKind(t *testing.T) {
+	tests := []struct {
+		name     string
+		kindJSON string
+		want     SecretKind
+		wantErr  bool
+	}{
+		{name: "defaults to field", want: SecretKindField},
+		{name: "accepts field", kindJSON: `, "kind": "field"`, want: SecretKindField},
+		{name: "accepts file", kindJSON: `, "kind": "file"`, want: SecretKindFile},
+		{name: "rejects unknown kind", kindJSON: `, "kind": "document"`, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "config.json")
+			configData := `{"secrets":[{"path":"test/secret","reference":"op://vault/item/value"` + tt.kindJSON + `}]}`
+			if err := os.WriteFile(configPath, []byte(configData), 0600); err != nil {
+				t.Fatalf("Failed to write config: %v", err)
+			}
+
+			cfg, err := Load(configPath)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("Expected invalid kind error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Failed to load config: %v", err)
+			}
+			if got := cfg.Secrets[0].Kind; got != tt.want {
+				t.Fatalf("Expected kind %q, got %q", tt.want, got)
+			}
+		})
+	}
+}
+
+func TestLoadFileKindRequiresFilenameReference(t *testing.T) {
+	for _, tt := range []struct {
+		reference string
+		valid     bool
+	}{
+		{"op://vault/item/file.bin", true},
+		{"op://vault/item/section/file.bin", true},
+		{"op://vault/item//file.bin", false},
+		{"op://vault/item/%XX/file.bin", false},
+		{"op://vault/item/section/nested/file.bin", false},
+	} {
+		t.Run(tt.reference, func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "config.json")
+			configData := `{"secrets":[{"path":"test/file","reference":"` + tt.reference + `","kind":"file"}]}`
+			if err := os.WriteFile(configPath, []byte(configData), 0600); err != nil {
+				t.Fatalf("Failed to write config: %v", err)
+			}
+			_, err := Load(configPath)
+			if (err == nil) != tt.valid {
+				t.Fatalf("valid = %v, error = %v", tt.valid, err)
+			}
+		})
+	}
+}
+
 func TestLoadMultiple(t *testing.T) {
 	// Create temp config files
 	tmpDir, err := os.MkdirTemp("", "opnix-tests-*")

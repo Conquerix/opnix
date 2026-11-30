@@ -2,6 +2,7 @@
   config,
   lib,
   pkgs,
+  utils,
   ...
 }: let
   cfg = config.services.onepassword-secrets;
@@ -73,18 +74,28 @@ in {
     };
 
     secrets = lib.mkOption {
-      type = lib.types.attrsOf (lib.types.submodule ({ config, ... }: {
+      type = lib.types.attrsOf (lib.types.submodule ({
+        config,
+        name,
+        ...
+      }: {
         options = {
           name = lib.mkOption {
             type = lib.types.str;
-            default = config._module.args.name;
+            default = name;
             description = "Name of the file used in {option}`services.onepassword-secrets.outputDir`";
           };
 
           reference = lib.mkOption {
             type = lib.types.str;
-            description = "1Password reference in the format op://Vault/Item/field";
+            description = "1Password reference in the format op://Vault/Item/field or op://Vault/Item/filename";
             example = "op://Homelab/Database/password";
+          };
+
+          kind = lib.mkOption {
+            type = lib.types.enum ["field" "file"];
+            default = "field";
+            description = "Whether to resolve a text field or download a Document/attachment as raw bytes";
           };
 
           path = lib.mkOption {
@@ -233,6 +244,8 @@ in {
             description = "Enable systemd service integration and dependency management";
           };
 
+          groupByConsumer = lib.mkEnableOption "one reloadable OpNix unit per declared systemd service";
+
           services = lib.mkOption {
             type = lib.types.listOf lib.types.str;
             default = [];
@@ -266,13 +279,38 @@ in {
             description = "Change detection configuration";
           };
 
+          polling = lib.mkOption {
+            type = lib.types.submodule {
+              options = {
+                enable = lib.mkOption {
+                  type = lib.types.bool;
+                  default = false;
+                  description = "Periodically retrieve secrets from 1Password";
+                };
+
+                interval = lib.mkOption {
+                  type = lib.types.str;
+                  default = "6h";
+                  description = "Systemd time span between automatic secret retrievals";
+                  example = "30min";
+                };
+              };
+            };
+            default = {};
+            description = "Automatic 1Password polling configuration";
+          };
+
           errorHandling = lib.mkOption {
             type = lib.types.submodule {
               options = {
                 rollbackOnFailure = lib.mkOption {
                   type = lib.types.bool;
                   default = false;
-                  description = "Rollback secrets to previous versions if service restart fails";
+                  description = ''
+                    Reserved for future secret-file rollback handling. This option does not
+                    roll back NixOS generations or preserve 1Password references used by
+                    older generations.
+                  '';
                 };
 
                 continueOnError = lib.mkOption {
@@ -297,6 +335,77 @@ in {
       description = "Systemd service integration configuration";
     };
 
+    templates = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.submodule {
+        options = {
+          path = lib.mkOption {
+            type = lib.types.str;
+            description = "Output path for the rendered template";
+          };
+          content = lib.mkOption {
+            type = lib.types.str;
+            description = "Literal template content containing OpNix placeholders";
+          };
+          owner = lib.mkOption {
+            type = lib.types.str;
+            default = "root";
+          };
+          group = lib.mkOption {
+            type = lib.types.str;
+            default = "root";
+          };
+          mode = lib.mkOption {
+            type = lib.types.str;
+            default = "0600";
+          };
+
+          services = lib.mkOption {
+            type =
+              lib.types.either
+              (lib.types.listOf lib.types.str)
+              (lib.types.attrsOf (lib.types.submodule {
+                options = {
+                  restart = lib.mkOption {
+                    type = lib.types.bool;
+                    default = true;
+                    description = "Whether to restart the service when this secret changes";
+                  };
+
+                  signal = lib.mkOption {
+                    type = lib.types.nullOr lib.types.str;
+                    default = null;
+                    description = "Custom signal to send instead of restart (e.g., SIGHUP for reload)";
+                    example = "SIGHUP";
+                  };
+
+                  after = lib.mkOption {
+                    type = lib.types.listOf lib.types.str;
+                    default = ["opnix-secrets.service"];
+                    description = "Additional systemd dependencies for this service";
+                  };
+                };
+              }));
+            default = [];
+            description = "Services to manage when this template changes";
+          };
+        };
+      });
+      default = {};
+      description = "Named templates rendered with declarative field secrets at runtime";
+    };
+
+    placeholder = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      readOnly = true;
+      description = "Runtime placeholders for named field secrets";
+    };
+
+    templatePaths = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      readOnly = true;
+      description = "Resolved output paths for declarative templates";
+    };
+
     secretPaths = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
       default = {};
@@ -309,6 +418,21 @@ in {
   };
 
   config = lib.mkMerge [
+    {
+      services.onepassword-secrets.placeholder =
+        if cfg.enable
+        then lib.mapAttrs (name: _: "<OPNIX:${builtins.hashString "sha256" name}>") (lib.filterAttrs (_: secret: secret.kind == "field") (validateSecretKeys cfg.secrets))
+        else {};
+      services.onepassword-secrets.templatePaths =
+        if cfg.enable
+        then
+          lib.mapAttrs (name: template:
+            if lib.hasPrefix "/" template.path
+            then template.path
+            else "${cfg.outputDir}/${template.path}")
+          cfg.templates
+        else {};
+    }
     # Always define secretPaths to prevent evaluation errors (fixes MMI-88, MMI-92)
     (lib.mkIf (cfg.enable && cfg.secrets != {}) {
       services.onepassword-secrets.secretPaths =
@@ -330,30 +454,40 @@ in {
       # At least one configuration method must be specified
       configCount = lib.length (lib.filter (x: x) [hasMultipleConfigs hasDeclarativeSecrets]);
 
-      # Generate a temporary config file from declarative secrets
+      grouped = cfg.systemdIntegration.groupByConsumer;
+      declarativeConfig = {
+        secrets =
+          lib.mapAttrsToList (name: secret: {
+            inherit name;
+            path =
+              if secret.path != null
+              then secret.path
+              else name;
+            reference = secret.reference;
+            kind = secret.kind;
+            owner = secret.owner;
+            group = secret.group;
+            mode = secret.mode;
+            symlinks = secret.symlinks;
+            variables = secret.variables;
+            services = secret.services;
+          })
+          (validateSecretKeys cfg.secrets);
+        templates =
+          lib.mapAttrsToList (name: template: {
+            inherit name;
+            path = cfg.templatePaths.${name};
+            inherit (template) content owner group mode;
+            inherit (template) services;
+          })
+          cfg.templates;
+        pathTemplate = cfg.pathTemplate;
+        defaults = cfg.defaults;
+        systemdIntegration = builtins.removeAttrs cfg.systemdIntegration ["groupByConsumer"];
+      };
       declarativeConfigFile =
         if hasDeclarativeSecrets
-        then
-          pkgs.writeText "opnix-declarative-secrets.json" (builtins.toJSON {
-            secrets =
-              lib.mapAttrsToList (name: secret: {
-                path =
-                  if secret.path != null
-                  then secret.path
-                  else name;
-                reference = secret.reference;
-                owner = secret.owner;
-                group = secret.group;
-                mode = secret.mode;
-                symlinks = secret.symlinks;
-                variables = secret.variables;
-                services = secret.services;
-              })
-              (validateSecretKeys cfg.secrets);
-            pathTemplate = cfg.pathTemplate;
-            defaults = cfg.defaults;
-            systemdIntegration = cfg.systemdIntegration;
-          })
+        then pkgs.writeText "opnix-declarative-secrets.json" (builtins.toJSON declarativeConfig)
         else null;
 
       # Collect all config files
@@ -361,6 +495,89 @@ in {
         cfg.configFiles
         ++ (lib.optional hasDeclarativeSecrets declarativeConfigFile)
       );
+
+      processSecretsScript = ''
+        # Ensure output directory exists with correct permissions
+        mkdir -p ${cfg.outputDir}
+        chmod 751 ${cfg.outputDir}
+
+        # Create systemd integration directories if needed
+        ${lib.optionalString cfg.systemdIntegration.enable (
+          lib.optionalString cfg.systemdIntegration.changeDetection.enable ''
+            mkdir -p $(dirname ${cfg.systemdIntegration.changeDetection.hashFile})
+            chmod 755 $(dirname ${cfg.systemdIntegration.changeDetection.hashFile})
+          ''
+        )}
+
+        # Set up token file with correct group permissions if it exists
+        if [ -f ${cfg.tokenFile} ]; then
+          # Ensure token file has correct ownership and permissions
+          chown root:${opnixGroup} ${cfg.tokenFile}
+          chmod 640 ${cfg.tokenFile}
+        fi
+
+        # Handle missing token file gracefully - don't fail system boot
+        if [ ! -f ${cfg.tokenFile} ]; then
+          echo "WARNING: Token file ${cfg.tokenFile} does not exist!" >&2
+          echo "INFO: Using existing secrets, skipping updates" >&2
+          echo "INFO: Run 'opnix token set' to configure the token" >&2
+          exit 0
+        fi
+
+        # Validate token file permissions
+        if [ ! -r ${cfg.tokenFile} ]; then
+          echo "ERROR: Token file ${cfg.tokenFile} is not readable!" >&2
+          echo "INFO: Check file permissions or group membership" >&2
+          exit 1
+        fi
+
+        # Validate token is not empty
+        if [ ! -s ${cfg.tokenFile} ]; then
+          echo "ERROR: Token file is empty!" >&2
+          echo "INFO: Run 'opnix token set' to configure the token" >&2
+          exit 1
+        fi
+
+        # Run the secrets retrieval tool for each config file
+        ${lib.concatMapStringsSep "\n" (configFile: ''
+            echo "Processing config file: ${configFile}"
+            ${pkgsWithOverlay.opnix}/bin/opnix secret \
+              -token-file ${cfg.tokenFile} \
+              -config ${configFile} \
+              -output ${cfg.outputDir}
+          '')
+          allConfigFiles}
+
+        ${lib.optionalString cfg.systemdIntegration.enable ''
+          echo "INFO: Systemd integration enabled - services will be managed automatically"
+        ''}
+      '';
+
+      pollSecretsScript = ''
+        ${lib.optionalString cfg.systemdIntegration.changeDetection.enable ''
+          watcher_was_active=false
+          if ${pkgs.systemd}/bin/systemctl is-active --quiet opnix-secrets-watcher.path; then
+            ${pkgs.systemd}/bin/systemctl stop opnix-secrets-watcher.path
+            watcher_was_active=true
+          fi
+
+          restore_watcher() {
+            poll_status=$?
+            if [ "$watcher_was_active" = true ]; then
+              if ! ${pkgs.systemd}/bin/systemctl start opnix-secrets-watcher.path; then
+                echo "ERROR: Failed to restore opnix-secrets-watcher.path" >&2
+                if [ "$poll_status" -eq 0 ]; then
+                  poll_status=1
+                fi
+              fi
+            fi
+            exit "$poll_status"
+          }
+          trap restore_watcher EXIT
+        ''}
+
+        ${processSecretsScript}
+      '';
     in
       lib.mkMerge [
         # Validation assertions
@@ -371,6 +588,10 @@ in {
                 assertion = configCount > 0;
                 message = "OpNix: At least one of configFiles or secrets must be specified";
               }
+              {
+                assertion = cfg.templates == {} || hasDeclarativeSecrets;
+                message = "OpNix: templates require declarative secrets; configFiles have separate placeholder scopes";
+              }
             ]
             ++ (lib.flatten (lib.mapAttrsToList (name: secret: [
                 {
@@ -378,7 +599,12 @@ in {
                   message = "OpNix secret '${name}': mode '${secret.mode}' is not a valid octal permission (e.g., 0644, 0600)";
                 }
               ])
-              cfg.secrets));
+              cfg.secrets))
+            ++ (lib.mapAttrsToList (name: template: {
+                assertion = builtins.match "^(0[0-7]{3}|[0-7]{3})$" template.mode != null;
+                message = "OpNix template mode is not an ordinary octal permission: ${name}: ${template.mode}";
+              })
+              cfg.templates);
         }
 
         # Main configuration
@@ -392,6 +618,18 @@ in {
             })
             cfg.users);
 
+          # Make the CLI available on PATH without requiring a manual overlay.
+          # lib.lowPrio avoids a buildEnv collision if the user already added
+          # opnix to systemPackages manually — their copy silently wins.
+          environment.systemPackages = [(lib.lowPrio pkgsWithOverlay.opnix)];
+        }
+
+        (lib.mkIf grouped (import ./consumer-groups.nix {
+          inherit cfg declarativeConfig lib opnixGroup pkgs utils;
+          inherit (pkgsWithOverlay) opnix;
+        }))
+
+        (lib.mkIf (!grouped) {
           # Create systemd service instead of activation script
           systemd.services.opnix-secrets = {
             description = "OpNix Secret Management";
@@ -414,67 +652,12 @@ in {
               Group = opnixGroup;
             };
 
-            script = ''
-              # Ensure output directory exists with correct permissions
-              mkdir -p ${cfg.outputDir}
-              chmod 751 ${cfg.outputDir}
-
-              # Create systemd integration directories if needed
-              ${lib.optionalString cfg.systemdIntegration.enable (
-                lib.optionalString cfg.systemdIntegration.changeDetection.enable ''
-                  mkdir -p $(dirname ${cfg.systemdIntegration.changeDetection.hashFile})
-                  chmod 755 $(dirname ${cfg.systemdIntegration.changeDetection.hashFile})
-                ''
-              )}
-
-              # Set up token file with correct group permissions if it exists
-              if [ -f ${cfg.tokenFile} ]; then
-                # Ensure token file has correct ownership and permissions
-                chown root:${opnixGroup} ${cfg.tokenFile}
-                chmod 640 ${cfg.tokenFile}
-              fi
-
-              # Handle missing token file gracefully - don't fail system boot
-              if [ ! -f ${cfg.tokenFile} ]; then
-                echo "WARNING: Token file ${cfg.tokenFile} does not exist!" >&2
-                echo "INFO: Using existing secrets, skipping updates" >&2
-                echo "INFO: Run 'opnix token set' to configure the token" >&2
-                exit 0
-              fi
-
-              # Validate token file permissions
-              if [ ! -r ${cfg.tokenFile} ]; then
-                echo "ERROR: Token file ${cfg.tokenFile} is not readable!" >&2
-                echo "INFO: Check file permissions or group membership" >&2
-                exit 1
-              fi
-
-              # Validate token is not empty
-              if [ ! -s ${cfg.tokenFile} ]; then
-                echo "ERROR: Token file is empty!" >&2
-                echo "INFO: Run 'opnix token set' to configure the token" >&2
-                exit 1
-              fi
-
-              # Run the secrets retrieval tool for each config file
-              ${lib.concatMapStringsSep "\n" (configFile: ''
-                  echo "Processing config file: ${configFile}"
-                  ${pkgsWithOverlay.opnix}/bin/opnix secret \
-                    -token-file ${cfg.tokenFile} \
-                    -config ${configFile} \
-                    -output ${cfg.outputDir}
-                '')
-                allConfigFiles}
-
-              ${lib.optionalString cfg.systemdIntegration.enable ''
-                echo "INFO: Systemd integration enabled - services will be managed automatically"
-              ''}
-            '';
+            script = processSecretsScript;
           };
-        }
+        })
 
         # Systemd service integration
-        (lib.mkIf cfg.systemdIntegration.enable {
+        (lib.mkIf (cfg.systemdIntegration.enable && !grouped) {
           # Collect all services that need dependency management
           systemd.services = let
             # Extract services from individual secrets
@@ -487,7 +670,14 @@ in {
               cfg.secrets);
 
             # Combine with global services list
-            allServices = lib.unique (cfg.systemdIntegration.services ++ servicesFromSecrets);
+            servicesFromTemplates = lib.flatten (lib.mapAttrsToList (
+                _: template:
+                  if lib.isList template.services
+                  then template.services
+                  else lib.attrNames template.services
+              )
+              cfg.templates);
+            allServices = lib.unique (cfg.systemdIntegration.services ++ servicesFromSecrets ++ servicesFromTemplates);
 
             # Generate service configurations
             serviceConfigs = lib.listToAttrs (map (serviceName: {
@@ -526,8 +716,34 @@ in {
                 '';
               };
             };
+
+            pollingService = lib.optionalAttrs cfg.systemdIntegration.polling.enable {
+              opnix-secrets-poll = {
+                description = "Poll 1Password for OpNix secret changes";
+                after = ["network-online.target" "nss-lookup.target"];
+                wants = ["network-online.target" "nss-lookup.target"];
+                serviceConfig = {
+                  Type = "oneshot";
+                  User = "root";
+                  Group = opnixGroup;
+                };
+                script = pollSecretsScript;
+              };
+            };
           in
-            serviceConfigs // restartService;
+            serviceConfigs // restartService // pollingService;
+
+          systemd.timers = lib.mkIf cfg.systemdIntegration.polling.enable {
+            opnix-secrets-poll = {
+              description = "Periodically poll 1Password for OpNix secret changes";
+              wantedBy = ["timers.target"];
+              timerConfig = {
+                OnActiveSec = cfg.systemdIntegration.polling.interval;
+                OnUnitActiveSec = cfg.systemdIntegration.polling.interval;
+                Unit = "opnix-secrets-poll.service";
+              };
+            };
+          };
 
           # Create a systemd path unit for change detection if enabled
           systemd.paths = lib.mkIf cfg.systemdIntegration.changeDetection.enable {

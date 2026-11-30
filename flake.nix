@@ -23,14 +23,14 @@
 
       buildOpnix = pkgs.buildGoModule {
         pname = "opnix";
-        version = "0.10.1";
+        version = "0.12.0";
         inherit src;
         inherit vendorHash;
         subPackages = ["cmd/opnix"];
       };
 
       checks =
-        import ./nix/checks.nix {inherit pkgs src vendorHash;}
+        import ./nix/checks.nix {inherit pkgs nixpkgs system src vendorHash;}
         // {
           build = buildOpnix;
         };

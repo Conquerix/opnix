@@ -72,7 +72,12 @@ services.onepassword-secrets = {
 - **Type**: `attrsOf str`
 - **Default**: `{}`
 - **Description**: Computed paths for declarative secrets (automatically populated)
-- **Notes**: This option provides declarative references to secret file paths for use in other configuration sections
+- **Notes**: Values are runtime file paths, not secret values. OpNix creates the files during activation or service execution, after Nix evaluation has finished.
+
+Use these paths only with consumers that read files at runtime. Do not pass an
+OpNix path to `builtins.readFile`: pure evaluation cannot access the mutable
+runtime file, and embedding its contents in evaluated configuration could copy
+the secret into the Nix store, derivations, logs, or generation metadata.
 
 #### `users` (NixOS only)
 - **Type**: `listOf str`
@@ -118,6 +123,11 @@ services.onepassword-secrets.secrets = {
       owner = "caddy";
       mode = "0644";
     };
+    encryptedKey = {
+      reference = "op://Homelab/Keys/server.age";
+      kind = "file";
+      path = "/etc/keys/server.age";
+    };
   };
 ```
 
@@ -135,6 +145,12 @@ Each secret in the `secrets` attribute set supports these options:
 - **Type**: `str`
 - **Description**: 1Password reference in the format `op://Vault/Item/field` or `op://Vault/Item/Section/field`
 - **Example**: `"op://Homelab/Database/password"` or `"op://Homelab/SSL Certs/example.com/cert"`
+
+#### `kind`
+- **Type**: `enum ["field" "file"]`
+- **Default**: `"field"`
+- **Description**: Resolve a text field or download a Document/attachment as raw bytes
+- **Notes**: File references use `op://Vault/Item/filename` or `op://Vault/Item/Section/filename`; see [Binary Documents and Attachments](#binary-documents-and-attachments)
 
 #### `path`
 - **Type**: `nullOr str`
@@ -231,6 +247,11 @@ When using advanced service configuration (NixOS only), each service supports:
 
 Prefer ordering managed services with `After=opnix-secrets.service` and `Wants=opnix-secrets.service`. Avoid `Requires=opnix-secrets.service` unless the service must fail hard when OpNix fails; hard requirements can deadlock if OpNix triggers a restart while the managed service is ordered after `opnix-secrets.service`.
 
+`opnix-secrets.service` does not automatically restart after exit status `65`
+(missing, invalid, or ambiguous references) or `75` (1Password rate limiting).
+These conditions require configuration repair or waiting for the provider reset
+window rather than repeated systemd starts.
+
 ### Path Template Configuration
 
 #### `pathTemplate`
@@ -266,7 +287,10 @@ services.onepassword-secrets.systemdIntegration = {
   services = ["caddy" "postgresql"];
   restartOnChange = true;
   changeDetection.enable = true;
-  errorHandling.rollbackOnFailure = true;
+  polling = {
+    enable = true;
+    interval = "6h";
+  };
 };
 ```
 
@@ -303,6 +327,30 @@ services.onepassword-secrets.systemdIntegration = {
 - **Default**: `"/var/lib/opnix/secret-hashes.json"`
 - **Description**: File to store secret content hashes for change detection
 
+#### `polling`
+- **Type**: `pollingOptions`
+- **Default**: `{}`
+- **Description**: NixOS-only automatic polling for remote 1Password changes
+
+##### `polling.enable`
+- **Type**: `bool`
+- **Default**: `false`
+- **Description**: Enable periodic secret retrieval through `opnix-secrets-poll.timer`
+
+##### `polling.interval`
+- **Type**: `str`
+- **Default**: `"6h"`
+- **Description**: A systemd time span used for both the first poll after boot and subsequent polls
+- **Example**: `"30min"`
+
+The normal boot-time `opnix-secrets.service` still retrieves secrets immediately.
+Polling uses a separate repeatable oneshot and the existing content hashes, so
+unchanged values do not restart managed services. Failed polls are recorded in
+journald and are retried at the next configured interval rather than in a tight
+loop. The local path watcher is suspended during each poll and restored when it
+finishes, preventing OpNix's own file operations from scheduling a duplicate
+retrieval.
+
 #### `errorHandling`
 - **Type**: `errorHandlingOptions`
 - **Default**: `{}`
@@ -311,7 +359,8 @@ services.onepassword-secrets.systemdIntegration = {
 ##### `errorHandling.rollbackOnFailure`
 - **Type**: `bool`
 - **Default**: `false`
-- **Description**: Restore previous secrets on deployment failure
+- **Description**: Reserved for future secret-file rollback handling; currently has no runtime effect
+- **Notes**: This option does not roll back NixOS generations or preserve 1Password references used by older generations. Keep retired fields available through the rollback window instead.
 
 ##### `errorHandling.continueOnError`
 - **Type**: `bool`
@@ -362,7 +411,8 @@ programs.onepassword-secrets = {
 ```nix
 programs.onepassword-secrets.secrets = {
   sshPrivateKey = {
-    reference = "op://Personal/SSH/private-key";
+    reference = "op://Personal/SSH/id_ed25519";
+    kind = "file";
     path = ".ssh/id_rsa";
     mode = "0600";
   };
@@ -375,6 +425,11 @@ programs.onepassword-secrets.secrets = {
 - **Type**: `str`
 - **Description**: 1Password reference
 - **Example**: `"op://Personal/SSH/private-key"`
+
+#### `kind`
+- **Type**: `enum ["field" "file"]`
+- **Default**: `"field"`
+- **Description**: Resolve a text field or download a Document/attachment as raw bytes
 
 #### `path`
 - **Type**: `nullOr str`
@@ -419,6 +474,12 @@ When using `configFiles`, each JSON file should follow this structure:
       "owner": "caddy",
       "group": "caddy",
       "mode": "0644"
+    },
+    {
+      "path": "keys/server.age",
+      "reference": "op://Vault/Keys/server.age",
+      "kind": "file",
+      "mode": "0600"
     }
   ]
 }
@@ -429,6 +490,7 @@ When using `configFiles`, each JSON file should follow this structure:
 - `reference`: 1Password reference
 
 **Optional fields:**
+- `kind`: `"field"` (default) or `"file"`
 - `owner`: File owner (default: "root" for system, username for Home Manager)
 - `group`: File group (default: "root" for system, "users" for Home Manager)
 - `mode`: File permissions (default: "0600")
@@ -451,28 +513,62 @@ op://VaultName/ItemName/FieldName
 - `notes`: The item's notes field
 - Custom field names as defined in 1Password
 
+### Binary Documents and Attachments
+
+Set `kind = "file"` to retrieve bytes through the 1Password SDK file API. This
+supports both Document-category items and files attached to ordinary items:
+
+```text
+op://Vault/Item/filename
+op://Vault/Item/Section/filename
+```
+
+Vault, item, and section selectors match an exact title or ID. Without a section,
+the filename matches a Document or attachment name exactly. With a section, it
+matches only attachment names in that section, never the Document. Missing or
+ambiguous selectors and duplicate matching filenames fail with exit status `65`.
+OpNix never falls back from field resolution to file resolution automatically.
+Percent-encode special characters within individual components.
+
+All field and file references are resolved before any secret file is written,
+so a failed download leaves existing files unchanged. File contents remain raw
+bytes for materialization and change detection. The 1Password SDK limits file
+operations to 50 MB; larger files are not supported.
+
 ## Secret Path References
 
 OpNix automatically generates path references that can be used in other parts of your configuration:
 
-### System Configuration (NixOS/nix-darwin)
+### System Configuration (NixOS)
 
 ```nix
-# Access secret paths in your configuration
-services.postgresql = {
+services.onepassword-secrets = {
   enable = true;
-  initialScript = pkgs.writeText "init.sql" ''
-    ALTER USER postgres PASSWORD '$(cat ${config.services.onepassword-secrets.secretPaths.databasePassword})';
-  '';
+  secrets = {
+    sslCert = {
+      reference = "op://Homelab/SSL/certificate";
+      owner = "caddy";
+      group = "caddy";
+      mode = "0440";
+      services = ["caddy"];
+    };
+    sslKey = {
+      reference = "op://Homelab/SSL/private-key";
+      owner = "caddy";
+      group = "caddy";
+      mode = "0400";
+      services = ["caddy"];
+    };
+  };
 };
 
+# Caddy reads the certificate and key from these paths at runtime.
 services.caddy = {
   enable = true;
   virtualHosts."example.com" = {
-    tls = {
-      cert = config.services.onepassword-secrets.secretPaths.sslCert;
-      key = config.services.onepassword-secrets.secretPaths.sslKey;
-    };
+    extraConfig = ''
+      tls ${config.services.onepassword-secrets.secretPaths.sslCert} ${config.services.onepassword-secrets.secretPaths.sslKey}
+    '';
   };
 };
 ```
@@ -480,16 +576,34 @@ services.caddy = {
 ### Home Manager Configuration
 
 ```nix
-# Access secret paths in Home Manager
+programs.onepassword-secrets = {
+  enable = true;
+  secrets.gitSigningKey = {
+    reference = "op://Personal/Git/signing-key";
+    path = ".ssh/git_signing_key";
+    mode = "0600";
+  };
+};
+
+# Git reads the private key from this path when it signs a commit.
 programs.git = {
   enable = true;
   extraConfig = {
+    gpg.format = "ssh";
+    commit.gpgsign = true;
     user = {
-      signingkey = builtins.readFile config.programs.onepassword-secrets.secretPaths.gitSigningKey;
+      signingkey = config.programs.onepassword-secrets.secretPaths.gitSigningKey;
     };
   };
 };
 ```
+
+`secretPaths` cannot expose secret contents as Nix strings. Nix evaluates Home
+Manager configuration before OpNix retrieves secrets, and evaluated strings are
+often serialized into world-readable store paths. If an application requires an
+inline value rather than a file path or runtime command, generate that
+application's configuration outside the Nix store during activation or service
+startup. OpNix does not currently provide runtime template rendering.
 
 ## Service Integration
 
@@ -592,9 +706,9 @@ services.onepassword-secrets = {
 };
 ```
 
-### Change Detection and Rollback
+### Change Detection and Rollback Limits
 
-Enable advanced error handling:
+Configure content-based change detection:
 
 ```nix
 services.onepassword-secrets.systemdIntegration = {
@@ -603,13 +717,13 @@ services.onepassword-secrets.systemdIntegration = {
     enable = true;
     hashFile = "/var/lib/opnix/secret-hashes";
   };
-  errorHandling = {
-    rollbackOnFailure = true;
-    continueOnError = false;
-    maxRetries = 5;
-  };
 };
 ```
+
+`rollbackOnFailure` is currently reserved and does not restore secret files or
+roll back a NixOS generation. See
+[Secret Reference Migrations and Rollback Safety](./migration-guide.md#secret-reference-migrations-and-rollback-safety)
+before changing or deleting a 1Password field used by a deployed generation.
 
 ### Custom Token Locations
 

@@ -2,6 +2,7 @@ package validation
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"os/user"
 	"regexp"
@@ -19,10 +20,22 @@ func NewValidator() *Validator {
 	return &Validator{}
 }
 
+// ValidateTemplate checks template output metadata without accessing its content.
+func (v *Validator) ValidateTemplate(path, owner, group, mode string) error {
+	if err := v.validatePath(path, "template", map[string]string{}); err != nil {
+		return err
+	}
+	if err := v.validateOwnership(owner, group, "template"); err != nil {
+		return err
+	}
+	return v.validateMode(mode, "template")
+}
+
 // Secret represents a secret for validation
 type SecretData struct {
 	Path         string
 	Reference    string
+	Kind         string
 	Owner        string
 	Group        string
 	Mode         string
@@ -58,9 +71,18 @@ func (v *Validator) ValidateConfigStruct(secrets []SecretData) error {
 
 // validateSecret validates individual secret configuration
 func (v *Validator) validateSecret(secret SecretData, secretName string, seenPaths map[string]string) error {
+	if err := v.validateKind(secret.Kind, secretName); err != nil {
+		return err
+	}
+
 	// Validate reference
 	if err := v.validateReference(secret.Reference, secretName); err != nil {
 		return err
+	}
+	if secret.Kind == "file" {
+		if err := v.validateFileReference(secret.Reference, secretName); err != nil {
+			return err
+		}
 	}
 
 	// Validate path and resolve final path
@@ -88,6 +110,42 @@ func (v *Validator) validateSecret(secret SecretData, secretName string, seenPat
 		return err
 	}
 
+	return nil
+}
+
+func (v *Validator) validateKind(kind, secretName string) error {
+	if kind == "" || kind == "field" || kind == "file" {
+		return nil
+	}
+	return errors.ConfigValidationError(
+		fmt.Sprintf("%s.kind", secretName),
+		kind,
+		"Kind must be field or file",
+		[]string{"Use field for text values", "Use file for Documents and attachments"},
+	)
+}
+
+func (v *Validator) validateFileReference(reference, secretName string) error {
+	parts := strings.Split(strings.TrimPrefix(reference, "op://"), "/")
+	if len(parts) != 3 && len(parts) != 4 {
+		return errors.ConfigValidationError(
+			fmt.Sprintf("%s.reference", secretName),
+			reference,
+			"File references must have 3 or 4 parts: vault/item/[section/]filename",
+			[]string{"Use format: op://Vault/Item/filename or op://Vault/Item/Section/filename"},
+		)
+	}
+	for _, part := range parts {
+		decoded, err := url.PathUnescape(part)
+		if err != nil || decoded == "" {
+			return errors.ConfigValidationError(
+				fmt.Sprintf("%s.reference", secretName),
+				reference,
+				"File reference contains an invalid or empty component",
+				[]string{"Percent-encode special characters in each component"},
+			)
+		}
+	}
 	return nil
 }
 
