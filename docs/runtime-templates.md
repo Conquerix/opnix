@@ -93,6 +93,27 @@ Replacement is literal, one-pass text substitution. OpNix does not parse the out
 
 On NixOS, template `services` accepts the existing list of service names or an attribute set with actions such as `restart` and `signal`. With systemd integration and change detection configured, changes to rendered template output participate in hashing and service handling. nix-darwin accepts a list of service names; Home Manager has no per-template `services` option.
 
+## Per-service provisioning on NixOS
+
+Set `services.onepassword-secrets.systemdIntegration.groupByConsumer = true;`
+if you want each service to fetch its own secrets. Declare exactly one service
+(without `.service`) on every secret and template. In the example above, add
+`secrets.apiToken.services = [ "myapp" ];` alongside its reference: a template
+and its source secrets must belong to the same service. Do not have different
+groups write to the same paths.
+
+OpNix generates `opnix-myapp.service`. Its hash file is the configured
+`changeDetection.hashFile` with `.myapp` appended. Run
+`sudo systemctl reload opnix-myapp.service` to refresh a running group without
+stopping the consumer; if initial provisioning failed, use `start` instead.
+OpNix only requests change-driven restarts when output bytes change. Normal
+systemd recovery actions can still start a consumer that failed earlier.
+
+The consumer pulls in its unit with `Wants=` and `After=`. Add `Requires=` if
+it must refuse to start without a successful fetch. Grouped mode requires
+change detection and does not support `configFiles`, the global service list,
+or periodic polling. The default single-unit behavior is unchanged.
+
 ## JSON configuration
 
 The CLI JSON schema has a `secrets` array and a separate `templates` array. A named field secret and its marker must be available in the same invocation. For example, the marker below is SHA-256 of the UTF-8 name `defaultSecret`:

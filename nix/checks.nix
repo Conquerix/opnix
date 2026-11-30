@@ -256,7 +256,63 @@ in {
     enable = true;
     interval = "45min";
   };
+  grouped =
+    (nixpkgs.lib.nixosSystem {
+      inherit system;
+      modules = [
+        ./module.nix
+        ({config, ...}: {
+          system.stateVersion = "26.05";
+          services.onepassword-secrets = {
+            enable = true;
+            systemdIntegration.groupByConsumer = true;
+            secrets.password = {
+              reference = "op://Example/App/password";
+              services = ["app"];
+            };
+            secrets.key = {
+              reference = "op://Example/Other/key";
+              services.other = {};
+            };
+            templates.appEnv = {
+              path = "app.env";
+              content = "PASSWORD=${config.services.onepassword-secrets.placeholder.password}";
+              services = ["app"];
+            };
+          };
+        })
+      ];
+    }).config;
+  groupedServices = grouped.systemd.services;
 in {
+  module-consumer-groups = assert !(groupedServices ? opnix-secrets);
+  assert !(grouped.systemd.paths ? opnix-secrets-watcher);
+  assert groupedServices.app.after == ["opnix-app.service"];
+  assert groupedServices.app.wants == ["opnix-app.service"];
+  assert groupedServices.other.after == ["opnix-other.service"];
+  assert groupedServices.opnix-app.reloadIfChanged;
+  assert groupedServices.opnix-app.serviceConfig.RemainAfterExit;
+  assert groupedServices.opnix-app.serviceConfig.ExecReload == groupedServices.opnix-app.serviceConfig.ExecStart;
+    pkgs.runCommand "opnix-module-consumer-groups" {
+      nativeBuildInputs = [pkgs.jq];
+      appCommand = groupedServices.opnix-app.serviceConfig.ExecStart;
+      otherCommand = groupedServices.opnix-other.serviceConfig.ExecStart;
+    } ''
+      app_config=$(printf '%s\n' "$appCommand" | grep -o '/nix/store/[^" ]*-opnix-app.json')
+      other_config=$(printf '%s\n' "$otherCommand" | grep -o '/nix/store/[^" ]*-opnix-other.json')
+      jq -e '
+        [.secrets[].name] == ["password"] and
+        .secrets[0].path == "/var/lib/opnix/secrets/password" and
+        [.templates[].name] == ["appEnv"] and
+        .systemdIntegration.changeDetection.hashFile == "/var/lib/opnix/secret-hashes.json.app"
+      ' "$app_config" >/dev/null
+      jq -e '
+        [.secrets[].name] == ["key"] and
+        .templates == [] and
+        .systemdIntegration.changeDetection.hashFile == "/var/lib/opnix/secret-hashes.json.other"
+      ' "$other_config" >/dev/null
+      touch "$out"
+    '';
   module-evaluation = assert !(defaultPollingConfig.services.onepassword-secrets.placeholder ? testFile);
   assert defaultPollingConfig.services.onepassword-secrets.placeholder.testSecret == "<OPNIX:36f0f4b6056ac4d0a4b7dbb7c94597c1d44c9d6c84dc370121deedbde5049560>";
   assert defaultPollingConfig.services.onepassword-secrets.templatePaths.appConfig == "/var/lib/opnix/secrets/app.conf";

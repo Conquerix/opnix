@@ -2,6 +2,7 @@
   config,
   lib,
   pkgs,
+  utils,
   ...
 }: let
   cfg = config.services.onepassword-secrets;
@@ -243,6 +244,8 @@ in {
             description = "Enable systemd service integration and dependency management";
           };
 
+          groupByConsumer = lib.mkEnableOption "one reloadable OpNix unit per declared systemd service";
+
           services = lib.mkOption {
             type = lib.types.listOf lib.types.str;
             default = [];
@@ -451,40 +454,40 @@ in {
       # At least one configuration method must be specified
       configCount = lib.length (lib.filter (x: x) [hasMultipleConfigs hasDeclarativeSecrets]);
 
-      # Generate a temporary config file from declarative secrets
+      grouped = cfg.systemdIntegration.groupByConsumer;
+      declarativeConfig = {
+        secrets =
+          lib.mapAttrsToList (name: secret: {
+            inherit name;
+            path =
+              if secret.path != null
+              then secret.path
+              else name;
+            reference = secret.reference;
+            kind = secret.kind;
+            owner = secret.owner;
+            group = secret.group;
+            mode = secret.mode;
+            symlinks = secret.symlinks;
+            variables = secret.variables;
+            services = secret.services;
+          })
+          (validateSecretKeys cfg.secrets);
+        templates =
+          lib.mapAttrsToList (name: template: {
+            inherit name;
+            path = cfg.templatePaths.${name};
+            inherit (template) content owner group mode;
+            inherit (template) services;
+          })
+          cfg.templates;
+        pathTemplate = cfg.pathTemplate;
+        defaults = cfg.defaults;
+        systemdIntegration = builtins.removeAttrs cfg.systemdIntegration ["groupByConsumer"];
+      };
       declarativeConfigFile =
         if hasDeclarativeSecrets
-        then
-          pkgs.writeText "opnix-declarative-secrets.json" (builtins.toJSON {
-            secrets =
-              lib.mapAttrsToList (name: secret: {
-                inherit name;
-                path =
-                  if secret.path != null
-                  then secret.path
-                  else name;
-                reference = secret.reference;
-                kind = secret.kind;
-                owner = secret.owner;
-                group = secret.group;
-                mode = secret.mode;
-                symlinks = secret.symlinks;
-                variables = secret.variables;
-                services = secret.services;
-              })
-              (validateSecretKeys cfg.secrets);
-            templates =
-              lib.mapAttrsToList (name: template: {
-                inherit name;
-                path = cfg.templatePaths.${name};
-                inherit (template) content owner group mode;
-                inherit (template) services;
-              })
-              cfg.templates;
-            pathTemplate = cfg.pathTemplate;
-            defaults = cfg.defaults;
-            systemdIntegration = cfg.systemdIntegration;
-          })
+        then pkgs.writeText "opnix-declarative-secrets.json" (builtins.toJSON declarativeConfig)
         else null;
 
       # Collect all config files
@@ -619,7 +622,14 @@ in {
           # lib.lowPrio avoids a buildEnv collision if the user already added
           # opnix to systemPackages manually — their copy silently wins.
           environment.systemPackages = [(lib.lowPrio pkgsWithOverlay.opnix)];
+        }
 
+        (lib.mkIf grouped (import ./consumer-groups.nix {
+          inherit cfg declarativeConfig lib opnixGroup pkgs utils;
+          inherit (pkgsWithOverlay) opnix;
+        }))
+
+        (lib.mkIf (!grouped) {
           # Create systemd service instead of activation script
           systemd.services.opnix-secrets = {
             description = "OpNix Secret Management";
@@ -644,10 +654,10 @@ in {
 
             script = processSecretsScript;
           };
-        }
+        })
 
         # Systemd service integration
-        (lib.mkIf cfg.systemdIntegration.enable {
+        (lib.mkIf (cfg.systemdIntegration.enable && !grouped) {
           # Collect all services that need dependency management
           systemd.services = let
             # Extract services from individual secrets
