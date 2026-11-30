@@ -73,8 +73,18 @@ in {
     };
 
     secrets = lib.mkOption {
-      type = lib.types.attrsOf (lib.types.submodule {
+      type = lib.types.attrsOf (lib.types.submodule ({
+        config,
+        name,
+        ...
+      }: {
         options = {
+          name = lib.mkOption {
+            type = lib.types.str;
+            default = name;
+            description = "Name of the file used in {option}`services.onepassword-secrets.outputDir`";
+          };
+
           reference = lib.mkOption {
             type = lib.types.str;
             description = "1Password reference in the format op://Vault/Item/field or op://Vault/Item/filename";
@@ -89,7 +99,7 @@ in {
 
           path = lib.mkOption {
             type = lib.types.nullOr lib.types.str;
-            default = null;
+            default = "${cfg.outputDir}/${config.name}";
             description = "Custom path for the secret file. If null, uses pathTemplate or outputDir + secret name";
             example = "/etc/ssl/certs/app.pem";
           };
@@ -169,7 +179,7 @@ in {
             ];
           };
         };
-      });
+      }));
       default = {};
       description = ''
         Declarative secrets configuration (GitHub #11).
